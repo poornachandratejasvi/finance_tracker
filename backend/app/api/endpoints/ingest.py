@@ -22,7 +22,11 @@ from app.models.models import User, Bank, Category, Transaction, IngestMapping, 
 from app.services.transaction_service import TransactionService
 from app.services import shortcut_service
 from app.services.pdf_parser import PDFParser
-from app.services.transaction_hooks import dedupe_incoming_pending, dedupe_against_confirmed
+from app.services.transaction_hooks import (
+    dedupe_against_confirmed,
+    dedupe_incoming_pending,
+    unique_bank_for_amount,
+)
 
 router = APIRouter()
 
@@ -492,49 +496,78 @@ def ingest_transaction(
 # then a structural read, then AI, which stores the new shape for next time.
 
 
-def _match_bank_from_sms(db: Session, user: User, sender: Optional[str], body: str) -> Optional[int]:
-    """Best-effort: identify which of the caller's OWN banks this SMS is from,
-    using signals unlikely to false-positive (unlike guessing a per-bank SMS
-    template blind, which the generic amount regex above deliberately avoids).
-
-    Strongest signal: the user's own explicit `sms_sender_pattern` (e.g.
-    "HDFCBK", "AD-SBIINB") appearing in the sender id -- set once via the Bank
-    form, same idea as `sender_email` for the Gmail-sync side. Next: the
-    account number's last 4 digits appearing in the message body -- issuers
-    print exactly this in their own alert SMS ("... ending 6951..."). Weakest:
-    the bank's short `code` (e.g. "hdfc", "icici") appearing in the SENDER id
-    specifically, not the free-form body -- some codes (e.g. "sc", "yes") are
-    common English words and would false-positive constantly against real
-    message text. Only returns a match when exactly one bank fits at each
-    tier, so an ambiguous SMS falls through to the existing default-bank
-    behaviour instead of guessing wrong.
-    """
+def _sms_bank_records(db: Session, user: User):
     banks = db.query(Bank).filter(Bank.user_id == user.id, Bank.is_active == True).all()  # noqa: E712
-    sender_upper = (sender or "").upper()
+    records = []
+    for bank in banks:
+        digits = re.sub(r"\D", "", bank.account_number or "")
+        records.append({
+            "id": bank.id,
+            "name": bank.name,
+            "code": bank.code,
+            "bank_type": bank.bank_type,
+            "sms_sender_pattern": bank.sms_sender_pattern,
+            "account_last4": digits[-4:] if len(digits) >= 4 else None,
+        })
+    return records
 
-    pattern_matches = {
-        b.id for b in banks
-        if (pattern := (b.sms_sender_pattern or "").upper()) and pattern in sender_upper
-    }
-    if len(pattern_matches) == 1:
-        return next(iter(pattern_matches))
 
-    body_upper = (body or "").upper()
-    last4_matches = {
-        b.id for b in banks
-        if len(digits := re.sub(r"\D", "", b.account_number or "")) >= 4 and digits[-4:] in body_upper
-    }
-    if len(last4_matches) == 1:
-        return next(iter(last4_matches))
+def _match_bank_from_sms(db: Session, user: User, sender: Optional[str], body: str) -> Optional[int]:
+    """Which of the caller's own banks this SMS is from, or None.
 
-    code_matches = {
-        b.id for b in banks
-        if (code := (b.code or "").upper()) and len(code) >= 3 and code in sender_upper
-    }
-    if len(code_matches) == 1:
-        return next(iter(code_matches))
+    The rules live in sms_patterns.match_bank. A miss stays None so the caller
+    can still attach the SMS to the one existing transaction of the same
+    amount before falling back to the default account.
+    """
+    from app.services.sms_patterns import match_bank
 
-    return None
+    return match_bank(sender, body, _sms_bank_records(db, user))
+
+
+def _rehome_sibling_pending(db, user, target_bank_id, sibling_ids, transaction_type, amount, txn_date):
+    """Move a pending row that is the same purchase on another account of this bank.
+
+    IndusInd card SMS says "Card" and "Avl Lmt", but the alert email is often
+    filed on the savings account that owns transactionalert@indusind.com.
+    Duplicate matching is per account, so the row has to move onto the card
+    before that match can see it.
+    """
+    from datetime import timedelta
+    from app.models.models import Transaction, TransactionType
+    from app.services.transaction_hooks import _RECONCILE_WINDOW_DAYS, _AMOUNT_TOLERANCE
+
+    others = [bank_id for bank_id in sibling_ids if bank_id != target_bank_id]
+    if not others or amount is None or txn_date is None:
+        return
+    ttype = transaction_type.value if hasattr(transaction_type, "value") else transaction_type
+    if ttype not in ("debit", "credit"):
+        return
+    rows = db.query(Transaction).filter(
+        Transaction.user_id == user.id,
+        Transaction.bank_id.in_(others),
+        Transaction.is_confirmed.is_(False),
+        Transaction.transaction_type == TransactionType(ttype),
+        Transaction.amount >= amount - _AMOUNT_TOLERANCE,
+        Transaction.amount <= amount + _AMOUNT_TOLERANCE,
+        Transaction.transaction_date >= txn_date - timedelta(days=_RECONCILE_WINDOW_DAYS),
+        Transaction.transaction_date <= txn_date + timedelta(days=_RECONCILE_WINDOW_DAYS),
+    ).all()
+    if len(rows) != 1:
+        return
+    row = rows[0]
+    previous = db.query(Bank).filter(Bank.id == row.bank_id).first()
+    # Already counted against a card balance. Moving it would count the spend twice.
+    if previous and (previous.bank_type or "").lower() == "credit":
+        return
+    target = db.query(Bank).filter(Bank.id == target_bank_id).first()
+    if target is None:
+        return
+    row.bank_id = target_bank_id
+    try:
+        from app.services.balance_service import adjust_credit_balance_for_new_transaction
+        adjust_credit_balance_for_new_transaction(target, row)
+    except Exception:
+        pass
 
 
 class SmsIngestRequest(BaseModel):
@@ -560,10 +593,7 @@ def ingest_sms(
     in the Transactions list) -- same semantics as every other real-time-alert path, later
     superseded by the matching statement PDF row via create_or_reconcile_transaction
     once the real statement arrives."""
-    amount = None
-    transaction_type = None
     description = payload.text.strip()[:140]
-    via = "structure"
 
     from app.services.sms_sample_service import interpret
     decision = interpret(db, user, payload.text, payload.sender, use_ai=True, remember_result=True)
@@ -578,28 +608,48 @@ def ingest_sms(
     transaction_type = decision.get("transaction_type")
     if decision.get("description"):
         description = decision["description"]
-    via = decision.get("via") or "structure"
 
     if amount is None or amount <= 0:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "Couldn't find an amount in this text.")
 
+    from app.services.sms_patterns import card_account_id, extract_sms_date, mentioned_bank_ids
+    txn_date = decision.get("transaction_date") or extract_sms_date(payload.text) or datetime.utcnow()
+
     mapping = _active_mapping(db, user)
-    matched_bank_id = decision.get("bank_id") or _match_bank_from_sms(db, user, payload.sender, payload.text)
-    bank_id = (
-        payload.bank_id
-        or matched_bank_id
-        or (mapping.default_bank_id if (mapping and mapping.default_bank_id) else _get_external_bank(db, user).id)
+    bank_records = _sms_bank_records(db, user)
+    from app.services.sms_patterns import match_bank
+    matched_bank_id = payload.bank_id or decision.get("bank_id") or match_bank(payload.sender, payload.text, bank_records)
+    mentioned = mentioned_bank_ids(payload.text, bank_records)
+    # "spent on IndusInd Card ... Avl Lmt" is the card, even though a savings
+    # account of the same bank also matches the name in the text.
+    if matched_bank_id is None:
+        matched_bank_id = card_account_id(payload.text, bank_records, set(mentioned))
+    if matched_bank_id is not None:
+        _rehome_sibling_pending(db, user, matched_bank_id, mentioned, transaction_type, amount, txn_date)
+    elif mentioned:
+        matched_bank_id = unique_bank_for_amount(
+            db, user.id, transaction_type, amount, txn_date, bank_ids=mentioned,
+        )
+    # Last resort: exactly one existing row of this amount, on any account.
+    if matched_bank_id is None:
+        matched_bank_id = unique_bank_for_amount(db, user.id, transaction_type, amount, txn_date)
+    bank_id = matched_bank_id or (
+        mapping.default_bank_id if (mapping and mapping.default_bank_id) else _get_external_bank(db, user).id
     )
     if not db.query(Bank.id).filter(Bank.id == bank_id, Bank.user_id == user.id).first():
         bank_id = _get_external_bank(db, user).id
 
-    notes = "Auto-detected from SMS" + (f" ({via})" if via else "") + (f" ({payload.sender})" if payload.sender else "")
+    # The note is the message itself. "Auto-detected from SMS (ai)" hid the
+    # text the shortcut had just forwarded.
     record = {
         "amount": amount,
         "description": description,
         "transaction_type": transaction_type,
-        "notes": notes,
+        "transaction_date": txn_date,
+        "notes": payload.text.strip()[:4000],
     }
+    if decision.get("balance") is not None:
+        record["balance"] = decision["balance"]
     result = _ingest_one(db, user, record, None, bank_id, allow_duplicates, source=payload.source)
     if result.get("error"):
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=result["error"])

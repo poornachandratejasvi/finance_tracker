@@ -123,5 +123,130 @@ class TestSamples(unittest.TestCase):
         self.assertIsNone(skeleton_for_sample("no money here", amount=10, is_transaction=True))
 
 
+PLUXEE_SPEND = (
+    "Rs. 995.00 spent from Pluxee  Meal wallet, card no.xx1234 on "
+    "17-08-2026 16:03:14 at NEW SHAKTHI  . Avl bal Rs.24342.81. Not you call 18002161234"
+)
+PLUXEE_PAYMENT = (
+    "You've made a payment of ₹995.00 at SWIGGY. Please call 18002161234. "
+    "Updated Account Balance ₹1,000.00"
+)
+
+
+class TestPluxeeSms(unittest.TestCase):
+    def test_spend_sms_is_the_purchase_not_the_balance(self):
+        from app.services.sms_patterns import structural_parse
+
+        parsed = structural_parse(PLUXEE_SPEND)
+        self.assertEqual(parsed["amount"], 995.0)
+        self.assertEqual(parsed["transaction_type"], "debit")
+        self.assertEqual(parsed["balance"], 24342.81)
+        self.assertEqual(parsed["description"], "NEW SHAKTHI")
+        self.assertEqual(parsed["transaction_date"].isoformat(), "2026-08-17T16:03:14")
+
+    def test_payment_of_is_a_debit_and_ignores_the_updated_balance(self):
+        from app.services.sms_patterns import structural_parse
+
+        parsed = structural_parse(PLUXEE_PAYMENT)
+        self.assertEqual(parsed["amount"], 995.0)
+        self.assertEqual(parsed["transaction_type"], "debit")
+        self.assertEqual(parsed["balance"], 1000.0)
+        self.assertEqual(parsed["description"], "SWIGGY")
+
+    def test_a_payment_reminder_is_not_a_purchase(self):
+        from app.services.sms_patterns import decide, structural_parse
+
+        text = "Total amt of Rs.1769 is due by 12/12/26 on RBL Bank Credit Card (xxxx29). Pls Pay."
+        self.assertIsNone(structural_parse(text))
+        self.assertEqual(decide(text, [])["action"], "ignore")
+
+    def test_indusind_card_spend_uses_the_purchase_and_the_card(self):
+        from app.services.sms_patterns import card_account_id, mentioned_bank_ids, structural_parse
+
+        text = (
+            "INR 995.00 spent on IndusInd Card XX3563 on 09-12-2026 07:40:31 pm "
+            "at UPI TAAZA VEGETABLES A. Avl Lmt: INR 27,007.48."
+        )
+        parsed = structural_parse(text)
+        self.assertEqual(parsed["amount"], 995.0)
+        self.assertEqual(parsed["transaction_type"], "debit")
+        self.assertEqual(parsed["balance"], 27007.48)
+        self.assertEqual(parsed["description"], "UPI TAAZA VEGETABLES A")
+        self.assertEqual(parsed["transaction_date"].isoformat(), "2026-12-09T19:40:31")
+        banks = [
+            {"id": 16, "name": "IndusInd", "code": "IndusInd", "bank_type": "credit"},
+            {"id": 19, "name": "indusind", "code": "indusind", "bank_type": "savings"},
+        ]
+        mentioned = mentioned_bank_ids(text, banks)
+        self.assertEqual(set(mentioned), {16, 19})
+        self.assertEqual(card_account_id(text, banks, set(mentioned)), 16)
+
+    def test_credited_for_and_debited_from_is_a_credit(self):
+        from app.services.sms_patterns import structural_parse
+
+        text = (
+            "Your a/c no. XXXXXXX5963 is credited for Rs. 56384.00 on 09-12-2026 11:10 "
+            "and debited from a/c no. XXXXXXXXXXXXX4266 (UPI Ref no 670979986907)"
+        )
+        parsed = structural_parse(text)
+        self.assertEqual(parsed["amount"], 56384.0)
+        self.assertEqual(parsed["transaction_type"], "credit")
+
+    def test_pluxee_wallet_credit_ignores_the_wallet_balance(self):
+        from app.services.sms_patterns import structural_parse
+
+        text = (
+            "Your Pluxee Card has been successfully credited with Rs.8800 towards Meal Wallet "
+            "on Fri Nov 27 2026 21:13:44. Your current Meal Wallet balance is Rs.51964.90."
+        )
+        parsed = structural_parse(text)
+        self.assertEqual(parsed["amount"], 8800.0)
+        self.assertEqual(parsed["transaction_type"], "credit")
+        self.assertEqual(parsed["balance"], 51964.90)
+
+    def test_pluxee_in_the_text_selects_that_bank_without_a_sender(self):
+        from app.services.sms_patterns import match_bank
+
+        banks = [
+            {"id": 1, "name": "HDFC Bank", "code": "hdfc", "sms_sender_pattern": "HDFCBK", "account_last4": "2161"},
+            {"id": 2, "name": "Pluxee Meal", "code": "pluxee", "sms_sender_pattern": None, "account_last4": "1234"},
+        ]
+        self.assertEqual(match_bank(None, PLUXEE_SPEND, banks), 2)
+
+    def test_helpline_digits_do_not_steal_another_card(self):
+        from app.services.sms_patterns import match_bank
+
+        banks = [
+            {"id": 1, "name": "Other", "code": "othr", "sms_sender_pattern": None, "account_last4": "2161"},
+            {"id": 2, "name": "Card", "code": "zzzz", "sms_sender_pattern": None, "account_last4": "1234"},
+        ]
+        self.assertEqual(match_bank(None, PLUXEE_SPEND, banks), 2)
+        self.assertIsNone(match_bank(None, "Not you call 18002161234", banks[:1]))
+
+    def test_a_learned_ai_sample_does_not_override_the_structural_read(self):
+        from app.services.sms_patterns import decide, skeleton_for_sample
+
+        wrong = {
+            "skeleton": skeleton_for_sample(PLUXEE_SPEND, amount=24342.81, balance=995, is_transaction=True),
+            "is_transaction": True,
+            "transaction_type": "debit",
+            "description": "balance",
+            "bank_id": None,
+            "source": "ai",
+        }
+        decision = decide(PLUXEE_SPEND, [wrong])
+        self.assertEqual(decision["via"], "structure")
+        self.assertEqual(decision["amount"], 995.0)
+
+    def test_sender_pattern_still_wins(self):
+        from app.services.sms_patterns import match_bank
+
+        banks = [
+            {"id": 1, "name": "State Bank", "code": "sbi", "sms_sender_pattern": "SBIINB", "account_last4": "5963"},
+        ]
+        text = "Your a/c XX5963 is debited for Rs.500.00 on 26-11-2026. Avl Bal Rs 100.00"
+        self.assertEqual(match_bank("AD-SBIINB", text, banks), 1)
+
+
 if __name__ == "__main__":
     unittest.main()

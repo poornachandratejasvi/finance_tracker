@@ -63,6 +63,37 @@ def find_pending_match(db, user_id: int, bank_id: int, transaction_type, amount,
     return query.order_by(Transaction.id.asc()).first()
 
 
+def unique_bank_for_amount(db, user_id: int, transaction_type, amount, txn_date, bank_ids=None):
+    """The one bank that already has this amount and direction inside the
+    reconcile window, or None when there isn't exactly one.
+
+    An SMS whose sender and card number didn't identify an account still
+    shouldn't open a second row on External when the same purchase is already
+    on the real bank (the email alert usually lands first). Two banks both
+    having that amount is left alone — guessing would file it on the wrong one.
+    """
+    from app.models.models import Transaction, TransactionType
+
+    ttype = transaction_type.value if hasattr(transaction_type, "value") else transaction_type
+    if amount is None or txn_date is None or ttype not in ("debit", "credit"):
+        return None
+    query = db.query(Transaction.bank_id).filter(
+        Transaction.user_id == user_id,
+        Transaction.transaction_type == TransactionType(ttype),
+        Transaction.amount >= amount - _AMOUNT_TOLERANCE,
+        Transaction.amount <= amount + _AMOUNT_TOLERANCE,
+        Transaction.transaction_date >= txn_date - timedelta(days=_RECONCILE_WINDOW_DAYS),
+        Transaction.transaction_date <= txn_date + timedelta(days=_RECONCILE_WINDOW_DAYS),
+    )
+    if bank_ids:
+        query = query.filter(Transaction.bank_id.in_(list(bank_ids)))
+    rows = query.distinct().all()
+    bank_ids = {row[0] for row in rows}
+    if len(bank_ids) == 1:
+        return next(iter(bank_ids))
+    return None
+
+
 def find_confirmed_match(db, user_id: int, bank_id: int, transaction_type, amount, txn_date):
     """Fuzzy-match an existing CONFIRMED transaction -- stops a real-time source
     from creating a new pending duplicate when the real purchase was already
